@@ -10,20 +10,19 @@ import scala.scalanative.unsigned._
 import scala.scalanative.windows.FileApi
 import scalanative.unsafe._
 
-// Works only between system processes. No thread support.
-// Although in JVM locks are held on behalf the entire Java
-// Virtual Machine, and are not suitable for controlling access
-// to a file between different threads of the same JVM (which is
-// effectively what is being done here, with a process instead of
-// JVM), it should be still checked if multiple filelocks from
-// different threads (of the same JVM/process) overlap, according
-// to the java docs.
+/* The operating system lock underneath is owned by the process (fcntl record
+ * locks) or by the handle (LockFileEx), where Java specifies a lock held on
+ * behalf of the entire virtual machine. FileLockTable makes up the difference,
+ * refusing a request which overlaps one this process already holds; `fileKey`
+ * is this lock's entry in that table.
+ */
 private[java] final class FileLockImpl(
     channel: FileChannel,
     position: Long,
     size: Long,
     shared: Boolean,
-    fd: FileDescriptor
+    fd: FileDescriptor,
+    private[channels] val fileKey: FileLockTable.Key
 ) extends FileLock(channel, position, size, shared) {
   var released: Boolean = false
 
@@ -52,5 +51,6 @@ private[java] final class FileLockImpl(
         throw new IOException()
     }
     released = true
+    FileLockTable.remove(this)
   }
 }
