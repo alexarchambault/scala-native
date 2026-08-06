@@ -190,4 +190,73 @@ class BufferedInputStreamTest {
     val emptyIn = new BufferedInputStream(new ByteArrayInputStream(Array()))
     assertTrue(emptyIn.available() == 0)
   }
+
+  /* A source which hands over everything it has, then reports that a further
+   * request would block. read(b, off, len) is specified to stop there rather
+   * than ask for the rest.
+   */
+  private class ServeOnceThenBlock extends InputStream {
+    private var served = false
+    def read(): Int = throw new AssertionError("unused")
+    override def read(b: Array[Byte], off: Int, len: Int): Int =
+      if (served) throw new IOException("would have blocked")
+      else {
+        served = true
+        java.util.Arrays.fill(b, off, off + 10, 7.toByte)
+        10
+      }
+    override def available(): Int = if (served) 0 else 10
+  }
+
+  @Test def readStopsWhenNothingIsAvailableFromTheSource(): Unit = {
+    val in = new BufferedInputStream(new ServeOnceThenBlock, 64)
+    val a = new Array[Byte](100)
+
+    assertEquals(10, in.read(a, 0, 100))
+
+    val expected = new Array[Byte](100)
+    java.util.Arrays.fill(expected, 0, 10, 7.toByte)
+    assertArrayEquals(expected, a)
+  }
+
+  /* Bytes already handed over are not lost when the source then fails: the
+   * failure surfaces on the following read.
+   */
+  @Test def readKeepsBytesReceivedBeforeAnError(): Unit = {
+    val in = new BufferedInputStream(new ServeOnceThenBlock, 64)
+    val a = new Array[Byte](100)
+
+    assertEquals(10, in.read(a, 0, 100))
+    assertThrows(classOf[IOException], in.read(a, 10, 90))
+  }
+
+  @Test def readAcrossARefillDoesNotRepeatBytesWhenMarked(): Unit = {
+    val source = new InputStream {
+      private var position = 0
+      def read(): Int = throw new AssertionError("unused")
+      override def read(b: Array[Byte], off: Int, len: Int): Int = {
+        val n = Math.min(5, Math.min(len, exampleBytes0.length - position))
+        if (n <= 0) -1
+        else {
+          System.arraycopy(exampleBytes0, position, b, off, n)
+          position += n
+          n
+        }
+      }
+      override def available(): Int = exampleBytes0.length - position
+    }
+
+    val in = new BufferedInputStream(source, 64)
+    in.mark(64)
+
+    val a = new Array[Byte](10)
+    assertEquals(10, in.read(a, 0, 10))
+    assertArrayEquals(exampleBytes0, a)
+
+    in.reset()
+
+    val b = new Array[Byte](10)
+    assertEquals(10, in.read(b, 0, 10))
+    assertArrayEquals(exampleBytes0, b)
+  }
 }

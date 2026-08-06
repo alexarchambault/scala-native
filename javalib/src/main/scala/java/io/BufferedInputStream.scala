@@ -223,6 +223,19 @@ class BufferedInputStream(_in: InputStream, initialSize: Int)
     }
   }
 
+  /* From the spec of read(byte[], int, int): the iterated read on the source
+   * stream continues until one of the following becomes true:
+   *
+   *   - the requested number of bytes has been read,
+   *   - the source's read method returns -1, indicating end of file,
+   *   - the source's available method returns zero, indicating that further
+   *     input requests would block.
+   *
+   * That third condition is what makes a partially satisfiable read return
+   * what it has instead of blocking, and what keeps bytes already copied into
+   * the caller's buffer from being discarded when the source subsequently
+   * throws: the throw then happens on the *next* call.
+   */
   private def unsafeRead(
       targetBuffer: Array[Byte],
       initialOffset: Int,
@@ -234,50 +247,52 @@ class BufferedInputStream(_in: InputStream, initialSize: Int)
     var remaining: Int = requested
     var targetOffset: Int = initialOffset
     var bytesRead: Int = 0
+    var done: Boolean = false
 
-    while (remaining > 0) {
-      if (pos + remaining <= count) {
-        // all remaining can be read from the source buffer
+    while (!done) {
+      val available = count - pos
+
+      if (available > 0) {
+        val transferred = if (available < remaining) available else remaining
         System.arraycopy(
           sourceBuffer,
           pos,
           targetBuffer,
           targetOffset,
-          remaining
+          transferred
         )
-        pos += remaining
-        bytesRead += remaining
-        remaining = 0
-      } else {
-        val available = count - pos
-        if (available > 0) {
-          System.arraycopy(
-            sourceBuffer,
-            pos,
-            targetBuffer,
-            targetOffset,
-            available
-          )
-        }
+        pos += transferred
+        targetOffset += transferred
+        bytesRead += transferred
+        remaining -= transferred
 
+        // stop before an input request which would block
+        if (remaining == 0 || source.available() <= 0)
+          done = true
+      } else {
         // fill source buffer from source stream
         fillBuffer(sourceBuffer, source) match {
           // end of source stream
           case None =>
-            if (available == 0)
+            if (bytesRead == 0)
               bytesRead = -1
-            else
-              bytesRead += available
 
-            remaining = 0
+            done = true
 
           // source read into nextBuffer
           case Some(nextBuffer) =>
             sourceBuffer = nextBuffer
-            targetOffset += available
-            bytesRead += available
 
-            remaining -= available
+            /* A source which returns 0 for a non-empty request breaks its own
+             * contract. Treat it as end of stream rather than spinning, as
+             * the JDK does.
+             */
+            if (count - pos <= 0) {
+              if (bytesRead == 0)
+                bytesRead = -1
+
+              done = true
+            }
         }
       }
     }
