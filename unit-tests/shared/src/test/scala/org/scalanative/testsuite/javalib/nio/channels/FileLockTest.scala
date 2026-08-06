@@ -3,7 +3,8 @@ package org.scalanative.testsuite.javalib.nio.channels
 // Ported from Apache Harmony
 
 import java.io.{File, RandomAccessFile}
-import java.nio.channels.{FileChannel, FileLock}
+import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
+import java.util.concurrent.atomic.AtomicReference
 
 import org.junit.Assert._
 import org.junit.Assume._
@@ -18,6 +19,7 @@ import scala.scalanative.junit.utils.AssumesHelper._
 
 class FileLockTest {
 
+  private var tempFile: File = null
   private var readWriteChannel: FileChannel = null
   private var mockLock: MockFileLock = null
 
@@ -38,12 +40,15 @@ class FileLockTest {
   }
 
   @Before def setUp(): Unit = {
-    val tempFile = File.createTempFile("testing", "tmp")
+    tempFile = File.createTempFile("testing", "tmp")
     tempFile.deleteOnExit()
     val randomAccessFile = new RandomAccessFile(tempFile, "rw")
     readWriteChannel = randomAccessFile.getChannel()
     mockLock = new MockFileLock(readWriteChannel, 10, 100, false)
   }
+
+  private def openChannel(): FileChannel =
+    new RandomAccessFile(tempFile, "rw").getChannel()
 
   @After def tearDown(): Unit = {
     if (readWriteChannel != null) {
@@ -121,6 +126,91 @@ class FileLockTest {
     assertTrue(fileLock.isValid())
     fileLock.release()
     assertFalse(fileLock.isValid())
+  }
+
+  /* Locks are held on behalf of the whole virtual machine, so an overlapping
+   * request has to be refused even though the operating system, which owns
+   * its record locks per process, would grant it.
+   */
+
+  @Test def overlappingLockOnSameChannel(): Unit = {
+    val fileLock = readWriteChannel.lock(0L, 10L, false)
+    try {
+      assertThrows(
+        classOf[OverlappingFileLockException],
+        readWriteChannel.tryLock(5L, 10L, false)
+      )
+      assertThrows(
+        classOf[OverlappingFileLockException],
+        readWriteChannel.lock(5L, 10L, false)
+      )
+    } finally fileLock.release()
+  }
+
+  @Test def overlappingLockOnAnotherChannelOfSameFile(): Unit = {
+    val fileLock = readWriteChannel.lock(0L, 10L, false)
+    val otherChannel = openChannel()
+    try {
+      assertThrows(
+        classOf[OverlappingFileLockException],
+        otherChannel.tryLock(5L, 10L, false)
+      )
+    } finally {
+      fileLock.release()
+      otherChannel.close()
+    }
+  }
+
+  @Test def overlappingLockFromAnotherThread(): Unit = {
+    val fileLock = readWriteChannel.lock(0L, 10L, false)
+    try {
+      val thrown = new AtomicReference[Throwable](null)
+      val thread = new Thread(new Runnable {
+        def run(): Unit =
+          try readWriteChannel.tryLock(5L, 10L, false)
+          catch { case t: Throwable => thrown.set(t) }
+      })
+      thread.start()
+      thread.join()
+      assertTrue(
+        s"expected an OverlappingFileLockException, got ${thrown.get()}",
+        thrown.get().isInstanceOf[OverlappingFileLockException]
+      )
+    } finally fileLock.release()
+  }
+
+  @Test def nonOverlappingLocks(): Unit = {
+    val fileLock = readWriteChannel.lock(0L, 10L, false)
+    val otherChannel = openChannel()
+    try {
+      val adjacent = readWriteChannel.tryLock(10L, 10L, false)
+      assertNotNull("adjacent region of the same channel", adjacent)
+      adjacent.release()
+
+      val fromOther = otherChannel.tryLock(20L, 10L, false)
+      assertNotNull("distinct region of another channel", fromOther)
+      fromOther.release()
+    } finally {
+      fileLock.release()
+      otherChannel.close()
+    }
+  }
+
+  @Test def releasedLockNoLongerOverlaps(): Unit = {
+    readWriteChannel.lock(0L, 10L, false).release()
+    val fileLock = readWriteChannel.tryLock(5L, 10L, false)
+    assertNotNull(fileLock)
+    fileLock.release()
+  }
+
+  @Test def lockOfClosedChannelNoLongerOverlaps(): Unit = {
+    val otherChannel = openChannel()
+    otherChannel.lock(0L, 10L, false)
+    otherChannel.close()
+
+    val fileLock = readWriteChannel.tryLock(5L, 10L, false)
+    assertNotNull(fileLock)
+    fileLock.release()
   }
 
 }

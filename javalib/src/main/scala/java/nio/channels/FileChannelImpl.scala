@@ -9,6 +9,7 @@ import scala.scalanative.libc.errno.errno
 import scala.scalanative.libc.{LibcExt, stdio}
 import scala.scalanative.meta.LinktimeInfo.isWindows
 import scala.scalanative.nio.fs.unix.UnixException
+import scala.scalanative.posix.errno.{EACCES, EAGAIN}
 import scala.scalanative.posix.fcntl._
 import scala.scalanative.posix.fcntlOps._
 import scala.scalanative.posix.sys.statOps._
@@ -74,27 +75,69 @@ private[java] final class FileChannelImpl(
   override def force(metadata: Boolean): Unit =
     fd.sync()
 
-  @inline private def assertIfCanLock(): Unit =
-    ensureOpenForWrite()
+  @inline private def assertIfCanLock(shared: Boolean): Unit = {
+    ensureOpen()
+    if (shared && !openForReading)
+      throw new NonReadableChannelException()
+    if (!shared && !openForWriting)
+      throw new NonWritableChannelException()
+  }
 
   override def tryLock(
       position: Long,
       size: Long,
       shared: Boolean
   ): FileLock = {
-    assertIfCanLock()
-    if (isWindows) {
-      val flag = if (shared) 0.toUInt else LOCKFILE_EXCLUSIVE_LOCK
-      lockWindows(position, size, flag)
-    } else lockUnix(position, size, shared, F_SETLK)
+    assertIfCanLock(shared)
+    acquireLock(position, size, shared, blocking = false)
   }
 
   override def lock(position: Long, size: Long, shared: Boolean): FileLock = {
-    assertIfCanLock()
-    if (isWindows) {
-      val flag: DWord = if (shared) 0.toUInt else LOCKFILE_EXCLUSIVE_LOCK
-      lockWindows(position, size, LOCKFILE_FAIL_IMMEDIATELY | flag)
-    } else lockUnix(position, size, shared, F_SETLKW)
+    assertIfCanLock(shared)
+    acquireLock(position, size, shared, blocking = true)
+  }
+
+  private def acquireLock(
+      position: Long,
+      size: Long,
+      shared: Boolean,
+      blocking: Boolean
+  ): FileLock = {
+    val lock =
+      new FileLockImpl(
+        this,
+        position,
+        size,
+        shared,
+        fd,
+        FileLockTable.keyOf(fd)
+      )
+
+    /* Java locks are held on behalf of the entire process, where the operating
+     * system ones underneath are not, so an overlap with a lock this process
+     * already holds has to be found here. Recorded before the operating system
+     * request rather than after, so that a thread waiting in a blocking lock()
+     * is visible to a concurrent request for an overlapping region.
+     */
+    FileLockTable.add(lock)
+
+    val acquired =
+      try {
+        if (isWindows) lockWindows(position, size, shared, blocking)
+        else
+          lockUnix(position, size, shared, if (blocking) F_SETLKW else F_SETLK)
+      } catch {
+        case e: Throwable =>
+          FileLockTable.remove(lock)
+          throw e
+      }
+
+    if (acquired) lock
+    else {
+      // tryLock: the region is held by another process
+      FileLockTable.remove(lock)
+      null
+    }
   }
 
   @inline private def lockUnix(
@@ -102,24 +145,35 @@ private[java] final class FileChannelImpl(
       size: Long,
       shared: Boolean,
       command: CInt
-  ): FileLock = {
+  ): Boolean = {
     val fl = stackalloc[flock]()
     fl.l_start = position.toSize
     fl.l_len = size.toSize
     fl.l_pid = 0
-    fl.l_type = F_WRLCK
+    fl.l_type = if (shared) F_RDLCK else F_WRLCK
     fl.l_whence = stdio.SEEK_SET
-    if (fcntl(fd.fd, command, fl) == -1) {
-      throw new IOException("Could not lock file")
-    }
-    new FileLockImpl(this, position, size, shared, fd)
+    if (fcntl(fd.fd, command, fl) != -1) true
+    else if (command == F_SETLK && (errno == EACCES || errno == EAGAIN)) {
+      /* The region is held by another process. F_SETLK reports that with
+       * EACCES or EAGAIN, and tryLock answers null rather than failing.
+       */
+      false
+    } else throw new IOException("Could not lock file")
   }
 
   @inline private def lockWindows(
       position: Long,
       size: Long,
-      flags: DWord
-  ): FileLock = {
+      shared: Boolean,
+      blocking: Boolean
+  ): Boolean = {
+    val exclusive: DWord = if (shared) 0.toUInt else LOCKFILE_EXCLUSIVE_LOCK
+    /* LOCKFILE_FAIL_IMMEDIATELY belongs to tryLock, which must not wait.
+     * Without it LockFileEx blocks, which is what lock() asks for.
+     */
+    val flags =
+      if (blocking) exclusive
+      else LOCKFILE_FAIL_IMMEDIATELY | exclusive
 
     val dummy = stackalloc[DUMMYSTRUCTNAME]()
     dummy.Offset = position.toInt.toUInt
@@ -130,15 +184,19 @@ private[java] final class FileChannelImpl(
     overlapped.DUMMYSTRUCTNAME = !dummy
     overlapped.hEvent = fd.handle
 
-    if (!LockFileEx(
+    if (LockFileEx(
           fd.handle,
           flags,
           0.toUInt,
           size.toInt.toUInt,
           (size >> 32).toInt.toUInt,
           overlapped
-        )) throw new IOException("Could not lock file")
-    new FileLockImpl(this, position, size, true, fd)
+        )) true
+    else if (!blocking &&
+        ErrorHandlingApi.GetLastError() == ErrorCodes.ERROR_LOCK_VIOLATION) {
+      // held by another process, see lockUnix() above
+      false
+    } else throw new IOException("Could not lock file")
   }
 
   /* Buckle up, buckaroos!
